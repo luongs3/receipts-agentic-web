@@ -9,10 +9,12 @@
 // sandboxed coded tool, REST/toolbox tool, remote fetched-and-run network) executes
 // identically regardless of which loop drives it. The engine selects via ctx.useLangGraph.
 
-import { ChatMessageType, filterSlyData, allowedDownstreamSly, parseExternalAgent } from "./kernel.js";
-import { actionContext, proposalRefs } from "./actions.js";
+import { ChatMessageType, filterSlyData, allowedDownstreamSly, allowedFromDownstreamSly, parseExternalAgent } from "./kernel.js";
+import { actionContext, pickSlyData, proposalRefs } from "./actions.js";
 import { parseAgentResponse, agentPresentationContext, normalizePresentation, consolidateIntakePresentations } from "./cruse.js";
 import { applyPendingSteering, runInterruptibleModelCall } from "./turn-control.js";
+import { assertModelForRouter, effectiveModel } from "./model.js";
+import { RemoteRegistry } from "./remote.js";
 
 let invocationSequence = 0;
 
@@ -52,13 +54,17 @@ export function requiresThirdPartyApproval(ref, baseOrigin) {
 
 export function remoteIsInChain(ref, baseOrigin, chain = []) {
   try {
-    const parsed = parseExternalAgent(ref, baseOrigin);
-    return chain.includes(`${parsed.origin}::${parsed.agentName}`);
+    // The same key the engine gives a running network: the folder it is served from,
+    // then its name. baseOrigin is the folder of the network that lists ref.
+    return chain.includes(RemoteRegistry.peerOf(ref, baseOrigin).key);
   } catch {
     return false;
   }
 }
 
+// A partner call is counted before its consent card, so a call over a limit is
+// skipped without asking the visitor. Calls in one model step run in parallel, so
+// a check that did not count would let two calls to one partner both ask.
 export function consumeRemoteBudget(composition, targetKey, now = Date.now()) {
   if (!composition) return null;
   if (now >= composition.deadline) return "the composition deadline was reached";
@@ -72,6 +78,15 @@ export function consumeRemoteBudget(composition, targetKey, now = Date.now()) {
   return null;
 }
 
+// A call the visitor declined gives its place back, so it does not use up a limit.
+export function releaseRemoteBudget(composition, targetKey) {
+  if (!composition) return;
+  composition.remoteCalls = Math.max(0, composition.remoteCalls - 1);
+  const prior = composition.peerCalls.get(targetKey) || 0;
+  if (prior > 1) composition.peerCalls.set(targetKey, prior - 1);
+  else composition.peerCalls.delete(targetKey);
+}
+
 export function consumeAgentBudget(composition, now = Date.now()) {
   if (!composition) return null;
   if (now >= composition.deadline) return "the 90-second query deadline was reached";
@@ -80,6 +95,87 @@ export function consumeAgentBudget(composition, now = Date.now()) {
   }
   composition.agentCalls += 1;
   return null;
+}
+
+// What the visitor reads when a message's 90 seconds run out before its agents finish.
+export const OUT_OF_TIME = "The agents did not finish within the 90 seconds each message gets. Try again, or if your AI model is slow, choose a faster one in ⚙ AI model settings.";
+
+// The message's deadline as a signal for its model calls, on this site and in partner
+// networks. It aborts when the agents' 90 seconds are up, so a model call still running
+// stops there and a later one fails at once. The time the visitor spends on a dialog is
+// theirs: Engine.askVisitor pauses the clock while one is open, moves the deadline on by
+// as long, and resumes it.
+export class DeadlineClock {
+  constructor(composition) {
+    this.composition = composition;
+    this.controller = new AbortController();
+    this.signal = this.controller.signal;
+    this.timer = null;
+    this.ended = false;
+    this.resume();
+  }
+
+  // Run the clock to the deadline, or abort the signal if the deadline has passed.
+  resume() {
+    this.pause();
+    if (this.ended || this.signal.aborted) return;
+    const left = this.composition.deadline - Date.now();
+    if (left > 0) this.timer = setTimeout(() => this.resume(), left);
+    else this.controller.abort(new DOMException(OUT_OF_TIME, "TimeoutError"));
+  }
+
+  // Stop the clock, as while the visitor has a dialog open.
+  pause() {
+    clearTimeout(this.timer);
+    this.timer = null;
+  }
+
+  // The message is done. Stop for good, so no timer outlives it.
+  end() {
+    this.ended = true;
+    this.pause();
+  }
+}
+
+// Run one model call within the message's deadline. Its signal aborts at the deadline,
+// together with steering's for the top front agent, and a call that would start after
+// the deadline fails at once. A call stopped at the deadline fails with the reason,
+// whatever error its client gives for an aborted request. Both runners call their model
+// through this; the LangChain runner gets it as helpers.runInterruptibleModelCall.
+export function runModelCallInTime(composition, turnControl, invoke) {
+  const deadline = composition?.clock?.signal;
+  if (!deadline) return runInterruptibleModelCall(turnControl, invoke);
+  return runInterruptibleModelCall(turnControl, async (steering) => {
+    deadline.throwIfAborted();
+    const either = steering ? eitherSignal(steering, deadline) : null;
+    try {
+      return await invoke(either ? either.signal : deadline);
+    } catch (error) {
+      throw deadline.aborted ? deadline.reason : error;
+    } finally {
+      either?.release();
+    }
+  });
+}
+
+// A signal that aborts when either of two does, with that one's reason, and a function
+// that stops it following them once the call is over. AbortSignal.any does the first,
+// but Safari has it only from 17.4, and iPhones that stop at iOS 16 never get it.
+function eitherSignal(a, b) {
+  const either = new AbortController();
+  const follow = () => either.abort(a.aborted ? a.reason : b.reason);
+  if (a.aborted || b.aborted) follow();
+  else {
+    a.addEventListener("abort", follow, { once: true });
+    b.addEventListener("abort", follow, { once: true });
+  }
+  return {
+    signal: either.signal,
+    release: () => {
+      a.removeEventListener("abort", follow);
+      b.removeEventListener("abort", follow);
+    },
+  };
 }
 
 // Rough per-1M-token prices [input, output] for cost estimates. Approximate.
@@ -131,11 +227,35 @@ export function schemaFor(name, fn) {
   };
 }
 
+// Why a registered site action cannot be a website_* tool for this network, or "" when it
+// can. The site decides first: its manifest's actions.agentTools lists the actions its
+// agents may call.
+// - The visitor's own site gets its local-only actions. An irreversible one also needs
+//   the page's confirmation dialog.
+// - A partner network runs on this page, so it never gets this page's actions. It gets
+//   only the actions its own bridge shares with this page's origin, run with the
+//   partner's own code on the partner's origin. A read runs in a hidden frame. A write
+//   runs in the partner's own window, where the visitor confirms it.
+export function websiteToolRefusal(ctx, action) {
+  if (!action) return "no such action is registered for this network";
+  if (!(ctx.manifest?.actions?.agentTools || []).includes(action.name)) return "not listed in the manifest's actions.agentTools";
+  if (!ctx.isTop) {
+    if (action.availability !== "bridge") return "a partner network gets only actions its bridge shares";
+    return "";
+  }
+  if (action.availability !== "local-only") return "not a local-only action";
+  if (action.effect === "irreversible" && typeof ctx.confirmWebsiteActions !== "function") {
+    return "irreversible, and the page has no confirmation dialog";
+  }
+  return "";
+}
+
 // Build the tool table + OpenAI-style schemas for one agent's `tools`.
 export async function buildToolTable(ctx, spec, chain, parentSpan) {
   const { network } = ctx;
   const toolByName = new Map();
   const toolSchemas = [];
+  const actions = siteActions(ctx, network);
   for (const ref of spec.tools || []) {
     const c = network.classifyTool(ref);
     if (c.kind === "missing") continue;
@@ -177,32 +297,51 @@ export async function buildToolTable(ctx, spec, chain, parentSpan) {
       const name = safeName(parseExternalAgent(ref, ctx.baseOrigin).agentName);
       const host = hostOfUrl(ref);
       const label = ctx.network.linkLabels?.[ref] || name;
-      toolByName.set(name, { kind: "remote", url: ref, label });
+      // callerSpec is the agent that has this tool. Its allow rules decide the sly_data
+      // that goes to the partner and comes back.
+      toolByName.set(name, { kind: "remote", url: ref, label, callerSpec: spec });
       toolSchemas.push(schemaFor(name, { description: `Hand off to the ${label} network. Provide a natural-language request.` }));
     } else if (c.kind === "link") {
       // A dangling HOCON reference remains callable. Resolution is deferred until
       // the model actually selects it, at which point the UI asks for a peer URL.
       const name = safeName(ref);
-      toolByName.set(name, { kind: "link", reference: ref });
+      toolByName.set(name, { kind: "link", reference: ref, callerSpec: spec });
       toolSchemas.push(schemaFor(name, {
         description: `Hand off to the linked agent network "${ref}". If it is not linked yet, ask the developer for its nsDeploy site URL.`,
       }));
+    } else if (c.kind === "toolbox" && siteActionName(c.spec)) {
+      // Publisher opt-in: a toolbox agent that names a site action gives it to the agents
+      // that list it, as a neuro-san toolbox does for a coded tool. In a network with
+      // toolbox agents, an agent gets no other website actions. The model sees the toolbox
+      // agent's name with the action's own description and input schema.
+      // websiteToolRefusal says which ones this network may call.
+      const action = actions.get(siteActionName(c.spec));
+      const reason = websiteToolRefusal(ctx, action);
+      if (reason) {
+        ctx.trace?.note("toolbox_skip", { parent: parentSpan, origin: ctx.displayOrigin, tool: ref, toolbox: c.spec.toolbox, reason });
+        continue;
+      }
+      const name = safeName(c.ref);
+      if (toolByName.has(name)) throw new Error(`Duplicate website tool: ${name}`);
+      toolByName.set(name, { kind: "website", ref: action.ref, parallelSafe: false });
+      toolSchemas.push(schemaFor(name, { description: action.description, parameters: action.inputSchema }));
     } else {
       const name = safeName(c.ref);
       toolByName.set(name, c);
       toolSchemas.push(schemaFor(name, c.spec.function));
     }
   }
-  // Publisher opt-in: expose selected local website actions as model tools.
-  // Irreversible operations also require the host's confirmation callback.
-  const callable = new Set(ctx.manifest?.actions?.agentTools || []);
-  for (const action of ctx.actions?.catalog({ base: ctx.baseOrigin, network: network.name }) || []) {
-    if (!callable.has(action.name) || action.availability !== "local-only"
-      || (action.effect === "irreversible" && typeof ctx.confirmWebsiteActions !== "function")) continue;
-    const name = `website_${action.name}`;
-    if (toolByName.has(name)) throw new Error(`Duplicate website tool: ${name}`);
-    toolByName.set(name, { kind: "website", ref: action.ref, parallelSafe: false });
-    toolSchemas.push(schemaFor(name, { description: action.description, parameters: action.inputSchema }));
+  // A network file built before toolbox agents names none. Each of its agents then gets
+  // every action websiteToolRefusal allows, as older runtimes gave them, so a partner that
+  // has not rebuilt keeps its actions.
+  if (!namesWebsiteToolbox(network)) {
+    for (const action of actions.values()) {
+      if (websiteToolRefusal(ctx, action)) continue;
+      const name = `website_${action.name}`;
+      if (toolByName.has(name)) throw new Error(`Duplicate website tool: ${name}`);
+      toolByName.set(name, { kind: "website", ref: action.ref, parallelSafe: false });
+      toolSchemas.push(schemaFor(name, { description: action.description, parameters: action.inputSchema }));
+    }
   }
   if (network.config?.cruse) {
     toolByName.set("render_cruse", { kind: "presentation", parallelSafe: false });
@@ -223,6 +362,51 @@ export async function buildToolTable(ctx, spec, chain, parentSpan) {
     }));
   }
   return { toolByName, toolSchemas };
+}
+
+// The site actions this page registered for a network, by name.
+function siteActions(ctx, network) {
+  const actions = new Map();
+  for (const action of ctx.actions?.catalog({ base: ctx.baseOrigin, network: network.name }) || []) {
+    actions.set(action.name, action);
+  }
+  return actions;
+}
+
+// The site action a toolbox agent names, or null. The site's toolbox tools are called
+// website_<action>, as an agent lists them in its tools; the build adds the toolbox agent
+// for each such name. A toolbox agent with a URL is a REST tool.
+function siteActionName(spec) {
+  if (!spec || typeof spec.toolbox !== "string" || spec.args?.url) return null;
+  return spec.toolbox.startsWith("website_") ? spec.toolbox.slice("website_".length) : null;
+}
+
+// Whether any agent in the network is a toolbox agent for a site action. A network file
+// built before toolbox agents has none.
+function namesWebsiteToolbox(network) {
+  for (const agent of network.config?.tools || []) {
+    if (siteActionName(agent)) return true;
+  }
+  return false;
+}
+
+// Whether one agent gets at least one website tool from buildToolTable: an entry in its
+// tools that names an action this network may call or, in an older network file, any
+// action this network may call.
+function agentHasWebsiteTools(ctx, network, spec) {
+  const actions = siteActions(ctx, network);
+  if (!namesWebsiteToolbox(network)) {
+    for (const action of actions.values()) {
+      if (!websiteToolRefusal(ctx, action)) return true;
+    }
+    return false;
+  }
+  for (const ref of spec?.tools || []) {
+    const entry = typeof ref === "string" ? network.getAgentSpec(ref) : null;
+    const action = siteActionName(entry);
+    if (action && !websiteToolRefusal(ctx, actions.get(action))) return true;
+  }
+  return false;
 }
 
 // Merge a coded tool's returned sly_data back into the context with output
@@ -268,6 +452,16 @@ function changed(a, b) {
   try { return JSON.stringify(a) !== JSON.stringify(b); } catch { return true; }
 }
 
+// The error for a tool call that failed after something ran, such as a call to a
+// partner network that failed while it ran. executeToolCalls reports the call as failed
+// and gives the model this text instead of "Error from tool '<name>': ...", which the
+// template's rules read as "nothing ran" (templates/network.hocon).
+export function toolFailure(text, cause) {
+  const error = new Error(text, { cause });
+  error.toolResult = text;
+  return error;
+}
+
 // Execute sibling tool calls concurrently while preserving their model-visible
 // result order. Each sibling receives a private sly_data snapshot; writes are
 // merged back in call order so a faster tool cannot create nondeterministic state.
@@ -306,7 +500,9 @@ export async function executeToolCalls(ctx, calls, parentSpan, chain, { maxConcu
         results[index] = { ...call, content, slyData: callCtx.slyData };
       } catch (error) {
         const message = String(error?.message || error);
-        const content = `Error from tool '${call.name}': ${message}`;
+        const content = typeof error?.toolResult === "string"
+          ? error.toolResult
+          : `Error from tool '${call.name}': ${message}`;
         ctx.trace.end(span, { status: "error", error: message, resultPreview: content.slice(0, 240) });
         results[index] = { ...call, content, error, slyData: callCtx.slyData };
       }
@@ -343,17 +539,29 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
 
   if (entry.kind === "website") {
     const registered = ctx.actions.entries.get(entry.ref);
-    if (!registered || !ctx.manifest?.actions?.agentTools?.includes(registered.name)
-      || registered.base !== ctx.baseOrigin || registered.network !== ctx.network.name
-      || registered.availability !== "local-only"
-      || (registered.effect === "irreversible" && typeof ctx.confirmWebsiteActions !== "function")) {
+    // The same check that offered the tool, run again when the model calls it.
+    if (!registered || registered.base !== ctx.baseOrigin || registered.network !== ctx.network.name
+      || websiteToolRefusal(ctx, registered)) {
       throw new Error("Website action is not callable by this agent.");
     }
     const plan = ctx.actions.prepare({ kind: "action", action: entry.ref, arguments: args });
-    const confirm = registered.effect === "irreversible"
+    // The private keys the action reads go with the call, outside the model's arguments.
+    plan[0].slyData = pickSlyData(ctx.slyData, registered.slyData.reads);
+    // A partner's write is confirmed in the partner's own window, not on this page.
+    const confirm = registered.effect === "irreversible" && ctx.isTop
       ? ctx.confirmWebsiteActions : async () => true;
     const receipts = await ctx.actions.execute(plan, confirm, crypto.randomUUID());
-    return receipts?.[0] || { action: entry.ref, status: "cancelled", message: "Customer declined; nothing was submitted." };
+    const receipt = receipts?.[0];
+    if (!receipt) return { action: entry.ref, status: "cancelled", message: "Customer declined; nothing was submitted." };
+    // What the action wrote to sly_data stays in this network's sly_data. The model gets
+    // the receipt without it, and the trace shows only the key names.
+    if (receipt.slyData) {
+      const written = pickSlyData(receipt.slyData, registered.slyData.writes);
+      ctx.slyData = Object.assign(ctx.slyData || {}, written);
+      delete receipt.slyData;
+      trace.note("sly_data_written", { parent: parentSpan, origin: ctx.displayOrigin, action: registered.name, keys: Object.keys(written) });
+    }
+    return receipt;
   }
 
   if (entry.kind === "agent") {
@@ -408,12 +616,24 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
   if (entry.kind === "link") {
     const target = await ctx.resolveLink(entry.reference, parentSpan);
     if (!target) return `The user did not link '${entry.reference}'. Continue without it.`;
-    return dispatchToolCall(ctx, { kind: "remote", url: target, label: entry.reference }, args, parentSpan, chain);
+    return dispatchToolCall(ctx, { kind: "remote", url: target, label: entry.reference, callerSpec: entry.callerSpec }, args, parentSpan, chain);
   }
 
   if (entry.kind === "remote") {
     const requestText = argsToText(args);
     const host = hostOfUrl(entry.url);
+    const parsed = parseExternalAgent(entry.url, ctx.baseOrigin);
+    const budgetKey = `${parsed.origin}::${parsed.agentName}`;
+    // The limits come before the card, so the visitor is only asked about a call
+    // that will run.
+    const budgetReason = consumeRemoteBudget(ctx.composition, budgetKey);
+    if (budgetReason) {
+      ctx.trace.note("composition_limit", {
+        parent: parentSpan, origin: ctx.displayOrigin, target: entry.url,
+        reason: budgetReason, remoteCalls: ctx.composition?.remoteCalls,
+      });
+      return `Skipped ${entry.label || host}: ${budgetReason}. Continue with available results and do not retry it.`;
+    }
     if (requiresThirdPartyApproval(entry.url, ctx.baseOrigin)) {
       // The third-party peer has not been fetched yet, so consent genuinely
       // precedes contact. A network published by this same site stays local.
@@ -421,22 +641,20 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
         totalTokens: Math.round((requestText.length + 300) / 4) * 2,
         costText: ctx.mock ? "$0.00 (mock)" : null,
       };
-      const decision = await ctx.requestConsent?.({
-        kind: "network", peerLabel: entry.label || host, peerOrigin: host, requestText, est,
-      });
+      let decision;
+      try {
+        decision = await ctx.requestConsent?.({
+          kind: "network", peerLabel: entry.label || host, peerOrigin: host, requestText, est,
+        });
+      } catch (err) {
+        releaseRemoteBudget(ctx.composition, budgetKey);
+        throw err;
+      }
       if (decision === "decline") {
+        releaseRemoteBudget(ctx.composition, budgetKey);
         ctx.trace.note("consent", { parent: parentSpan, origin: ctx.displayOrigin, peerOrigin: host, decision: "declined" });
         return `The user declined to contact ${host}. Proceed without it and note that to the user.`;
       }
-    }
-    const parsed = parseExternalAgent(entry.url, ctx.baseOrigin);
-    const budgetReason = consumeRemoteBudget(ctx.composition, `${parsed.origin}::${parsed.agentName}`);
-    if (budgetReason) {
-      ctx.trace.note("composition_limit", {
-        parent: parentSpan, origin: ctx.displayOrigin, target: entry.url,
-        reason: budgetReason, remoteCalls: ctx.composition?.remoteCalls,
-      });
-      return `Skipped ${entry.label || host}: ${budgetReason}. Continue with available results and do not retry it.`;
     }
     // Approved — only now fetch-and-run the peer network.
     let session;
@@ -448,18 +666,33 @@ export async function dispatchToolCall(ctx, entry, args, parentSpan, chain) {
       }
       throw err;
     }
-    const downstreamSly = filterSlyData(ctx.slyData, allowedDownstreamSly(ctx.network.getAgentSpec(ctx.frontMan)) || []);
+    // As in neuro-san, the agent that makes the call sets the sly_data rules for it.
+    const callerSpec = entry.callerSpec || ctx.network.getAgentSpec(ctx.frontMan);
+    const downstreamSly = filterSlyData(ctx.slyData, allowedDownstreamSly(callerSpec) || []);
     const request = {
       user_message: { type: ChatMessageType.HUMAN, text: requestText },
       sly_data: downstreamSly,
       chat_filter: { chat_filter_type: "MINIMAL" },
     };
-    const result = await session.invoke(request, { parentSpan, chain, composition: ctx.composition });
+    const { result, slyData: returned } = await session.invoke(request, { parentSpan, chain, composition: ctx.composition });
+    // Keep only the fields this agent accepts back (allow.from_downstream). They join this
+    // call's sly_data, never the text the model reads. "__proto__" would change the
+    // object's prototype instead of adding a field, so it is skipped.
+    const accepted = filterSlyData(returned, allowedFromDownstreamSly(callerSpec));
+    for (const [key, value] of Object.entries(accepted)) if (key !== "__proto__") ctx.slyData[key] = value;
+    if (Object.keys(accepted).length) {
+      trace.note("sly_data_accepted", { parent: parentSpan, origin: ctx.displayOrigin, peerOrigin: host, keys: Object.keys(accepted) });
+    }
     for (const ref of proposalRefs(result)) ctx.allowedActionRefs?.add(ref);
     return result;
   }
 
   return `Error: unsupported tool kind '${entry.kind}'`;
+}
+
+// The model one agent sends. effectiveModel keeps this in step with the settings panel.
+function agentModel(ctx, spec) {
+  return effectiveModel(ctx.modelOverride, spec?.llm_config?.model_name, ctx.network.config?.llm_config?.model_name);
 }
 
 // Dispatcher: the LangChain.js runner when enabled, else the dependency-free
@@ -474,16 +707,25 @@ export async function runAgent(ctx, agentName, userText, parentSpan, chain) {
     });
     return parseAgentResponse(`Skipped ${agentName}: ${budgetReason}. Continue with available results and do not retry it.`, source);
   }
+  // Check here so both runners fail closed before tool discovery or a model call.
+  // Without a key, skip it: both runners report the missing key first.
+  if (ctx.apiKey && ctx.apiKey !== "demo") {
+    assertModelForRouter(agentModel(ctx, ctx.network.getAgentSpec(agentName)), ctx.mock, hostOfUrl(ctx.routerBaseUrl));
+  }
   // Scope prompt context to this invocation. Never mutate a shared agent spec or
   // ctx: siblings and remote networks can be running concurrently.
   const catalog = ctx.actions?.catalog({ base: ctx.baseOrigin, network: ctx.network.name }) || [];
   const presentationContext = agentPresentationContext(ctx, agentName);
-  const nativeTools = new Set(ctx.manifest?.actions?.agentTools || []);
-  const proposalCatalog = catalog.filter(action => !nativeTools.has(action.name)
-    || action.availability !== "local-only"
-    || (action.effect === "irreversible" && typeof ctx.confirmWebsiteActions !== "function"));
-  const websiteContext = proposalCatalog.length || !catalog.length
+  // An action that is not a tool here is offered as a proposal instead.
+  const proposalCatalog = catalog.filter(action => websiteToolRefusal(ctx, action));
+  // A partner network that shares no actions gets no note: "report a missing
+  // integration" would be wrong, since another site called it on purpose. The note about
+  // website tools goes only to an agent that has some. With toolbox agents, an agent may
+  // have none while others in the network do.
+  const websiteContext = proposalCatalog.length || (!catalog.length && ctx.isTop)
     ? actionContext(proposalCatalog)
+    : !catalog.length ? ""
+    : !agentHasWebsiteTools(ctx, ctx.network, ctx.network.getAgentSpec(agentName)) ? ""
     : "\nWebsite operations are connected as website_* tools. CRUSE forms remain available to collect missing details in one step. Return an ordinary form without submit.actions; its submitted values arrive as CRUSE interaction data on the next turn. Then call the appropriate website tool using those values. A form submission only supplies answers; checkout still requires the tool's browser confirmation. Do not report a missing integration.\n";
   const context = presentationContext + (presentationContext && ctx.actions ? websiteContext : "");
   const network = Object.create(ctx.network);
@@ -496,7 +738,8 @@ export async function runAgent(ctx, agentName, userText, parentSpan, chain) {
   const raw = ctx.externalRunner
     ? await ctx.externalRunner(local, agentName, userText, parentSpan, chain, {
       buildToolTable, dispatchToolCall, executeToolCalls, schemaFor, argsToText,
-      applyPendingSteering, runInterruptibleModelCall,
+      applyPendingSteering,
+      runInterruptibleModelCall: (turnControl, invoke) => runModelCallInTime(ctx.composition, turnControl, invoke),
     })
     : await runAgentManual(local, agentName, userText, parentSpan, chain);
   const result = parseAgentResponse(raw, source);
@@ -534,16 +777,19 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
     if (isTopFrontMan && ctx.history?.length) messages.push(...ctx.history);
     messages.push({ role: "user", content: userText });
 
-    const model = ctx.modelOverride || spec.llm_config?.model_name || network.config.llm_config?.model_name || ctx.defaultModel;
-    const maxSteps = spec.max_steps || network.config.max_steps || 12;
+    const model = agentModel(ctx, spec);
+    // A partner context carries this site's step limit (engine.js _makeCtx), so a partner
+    // network cannot raise it.
+    const maxSteps = Math.min(spec.max_steps || network.config.max_steps || 12, ctx.maxSteps || Infinity);
 
     let finalText = "";
+    let answered = false;
     for (let step = 0; step < maxSteps; step++) {
       if (isTopFrontMan) {
         applyPendingSteering(ctx.turnControl, (text) => messages.push({ role: "user", content: text }));
       }
       const onContentDelta = isTopFrontMan ? (t) => ctx.onAnswerDelta?.(t) : undefined;
-      const attempt = await runInterruptibleModelCall(isTopFrontMan ? ctx.turnControl : null, (signal) =>
+      const attempt = await runModelCallInTime(ctx.composition, isTopFrontMan ? ctx.turnControl : null, (signal) =>
         llm.chat({ model, messages, tools: toolSchemas, origin, parentSpan: agentSpan, onContentDelta, signal }));
       if (attempt.interrupted) {
         step -= 1; // steering retries the same model step; it is not an agent step
@@ -556,6 +802,7 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
       }
       if (res.toolCalls.length === 0) {
         finalText = res.content;
+        answered = true;
         break;
       }
       messages.push({ role: "assistant", content: res.content || null, tool_calls: res.toolCalls });
@@ -570,6 +817,11 @@ export async function runAgentManual(ctx, agentName, userText, parentSpan, chain
         messages.push({ role: "tool", tool_call_id: result.id, name: result.name, content: result.content });
         trace.note("tool_result", { parent: agentSpan, origin, tool: result.name, preview: result.content.slice(0, 200), type: ChatMessageType.AGENT_TOOL_RESULT });
       }
+    }
+    // A model that called tools on every step never answered. Fail, so the caller does
+    // not take an empty answer for one.
+    if (!answered) {
+      throw new Error(`Agent ${agentName} used all ${maxSteps} of its steps on tool calls and gave no answer.`);
     }
 
     trace.end(agentSpan, { answerChars: finalText.length });
